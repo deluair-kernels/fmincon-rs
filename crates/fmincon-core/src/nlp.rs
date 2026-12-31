@@ -148,7 +148,7 @@ fn update(kind: Hessian, h: &mut [f64], step: &[f64], y: &mut [f64], hs: &mut [f
 fn convex_model(h: &[f64], model: &mut [f64], n: usize) -> bool {
     let mut shift = 0.;
     let floor = 1e-10 * norm_inf(h).max(1.);
-    for _ in 0..18 {
+    for _ in 0..50 {
         model.copy_from_slice(h);
         let mut ok = true;
         for i in 0..n {
@@ -175,7 +175,7 @@ fn convex_model(h: &[f64], model: &mut [f64], n: usize) -> bool {
             }
             return true;
         }
-        shift = (10. * shift).max(floor);
+        shift = (2. * shift).max(floor);
     }
     false
 }
@@ -266,6 +266,7 @@ impl Newton {
         grad: &[f64],
         s: &[f64],
         lambda: &[f64],
+        tol: f64,
     ) -> Option<f64> {
         let e = lambda.len() - s.len();
         let z = &lambda[e..];
@@ -285,7 +286,8 @@ impl Newton {
             .map(|i| (s[i] + ap * self.ds[i]) * (z[i] + ad * self.dl[e + i]))
             .sum::<f64>()
             / s.len() as f64;
-        let target = mu * (aff / mu).clamp(0., 1.).powi(3);
+        // Keep inactive slacks well-scaled until the other KKT residuals converge.
+        let target = (mu * (aff / mu).clamp(0., 1.).powi(3)).max(0.01 * tol);
         for i in 0..s.len() {
             self.central[i] += self.ds[i] * self.dl[e + i] - target;
         }
@@ -401,12 +403,26 @@ pub fn fmincon(
         if hessian == Hessian::Exact {
             h.fill(f64::NAN);
             p.hessian(&pt.x, &lambda[fixed..fixed + m], &mut h);
+            // Mixed partials computed in different orders can differ by roundoff.
+            for i in 0..n {
+                for j in 0..i {
+                    let (lo, hi) = (h[i * n + j], h[j * n + i]);
+                    if (lo - hi).abs() > 1e-10 * lo.abs().max(hi.abs()).max(1.) {
+                        return Solution::invalid();
+                    }
+                    let mid = 0.5 * lo + 0.5 * hi;
+                    h[i * n + j] = mid;
+                    h[j * n + i] = mid;
+                }
+            }
         }
         if !h.iter().all(|v| v.is_finite()) || !convex_model(&h, &mut model, n) {
             break Status::NumericalFailure;
         }
         let (target, mut ap, mut ad) = if ip {
-            let Some(target) = newton.predictor_corrector(&pt, &model, &grad, &s, &lambda) else {
+            let Some(target) =
+                newton.predictor_corrector(&pt, &model, &grad, &s, &lambda, opts.tol)
+            else {
                 break Status::NumericalFailure;
             };
             (
@@ -475,7 +491,12 @@ pub fn fmincon(
                 for i in 0..s.len() {
                     diff -= target * (ap * newton.ds[i] / s[i]).ln_1p();
                 }
-                let roundoff = 32. * f64::EPSILON * (1. + pt.f.abs() + penalty * residual);
+                let roundoff = 32.
+                    * f64::EPSILON
+                    * (1.
+                        + pt.f.abs()
+                        + penalty * residual
+                        + penalty * norm_inf(&s) * s.len() as f64);
                 if diff <= 1e-4 * ap * descent + roundoff {
                     accepted = true;
                     break;
