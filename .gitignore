@@ -8,3 +8,7 @@
 target/
 __pycache__/
 .venv/
+
+*.log
+*.dta
+.ruff_cache/

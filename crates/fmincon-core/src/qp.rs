@@ -142,7 +142,12 @@ impl Qp<'_> {
                     }
                 }
             }
-            if kkt(a, b) && b.iter().all(|v| v.is_finite()) {
+            let solved = if barrier.is_some() {
+                w.factor.factor_solve(a, b)
+            } else {
+                kkt(a, b)
+            };
+            if solved {
                 return true;
             }
         }
@@ -184,7 +189,22 @@ impl Qp<'_> {
                     let product = if pass == 0 { 0. } else { ds[j] * dz[j] };
                     dz[j] = (z[j] * p.residual[self.eq + j] + target - product) / s[j];
                 }
-                if !self.step(p, w, set, Some((s, dz))) {
+                if pass == 1 {
+                    let d = n + self.eq;
+                    let b = &mut w.rhs[..d];
+                    for (v, g) in b
+                        .iter_mut()
+                        .zip(p.grad.iter().chain(&p.residual[..self.eq]))
+                    {
+                        *v = -g;
+                    }
+                    for (j, &q) in dz.iter().enumerate() {
+                        self.rows.get(self.eq + j, n).add(b, -q);
+                    }
+                    if !w.factor.correct(&w.matrix[..d * d], b) {
+                        return (Status::NumericalFailure, iter);
+                    }
+                } else if !self.step(p, w, set, Some((s, dz))) {
                     return (Status::NumericalFailure, iter);
                 }
                 for j in 0..self.rows.len() - self.eq {
@@ -227,12 +247,14 @@ fn limit(x: &[f64], d: &[f64], fraction: f64) -> f64 {
 }
 
 struct System {
+    factor: linalg::Predictor,
     matrix: Vec<f64>,
     rhs: Vec<f64>,
 }
 impl System {
     fn new(n: usize) -> Self {
         Self {
+            factor: Default::default(),
             matrix: vec![0.; n * n],
             rhs: vec![0.; n],
         }
@@ -395,6 +417,33 @@ impl Qp<'_> {
     }
 }
 
+// A small relative shift tolerates rounding at zero eigenvalues.
+// Work in scaled units to keep the pivots finite for very large H.
+fn convex(h: &[f64], n: usize, work: &mut [f64]) -> bool {
+    let scale = norm_inf(h);
+    if scale == 0. {
+        return true;
+    }
+    let slack = n as f64 * f64::EPSILON;
+    for i in 0..n {
+        for j in 0..=i {
+            let mut value = h[i * n + j] / scale;
+            for k in 0..j {
+                value -= work[i * n + k] * work[j * n + k];
+            }
+            if i == j {
+                if value < -slack || !value.is_finite() {
+                    return false;
+                }
+                work[i * n + j] = (value + slack).max(slack).sqrt();
+            } else {
+                work[i * n + j] = value / work[j * n + j];
+            }
+        }
+    }
+    true
+}
+
 /// Minimize 0.5 x' H x + g' x for symmetric positive semidefinite H.
 /// Multipliers correspond to linear rows, lower bounds, then upper bounds.
 pub fn qp_dual(
@@ -488,6 +537,9 @@ pub fn qp_dual(
         optimality: 0.,
     };
     let mut work = Workspace::new(n, eq, rows.len(), method == QpMethod::ActiveSet);
+    if !convex(h, n, &mut work.w.matrix) {
+        return (Solution::invalid(), vec![]);
+    }
     let (status, iterations) = match method {
         QpMethod::ActiveSet => problem.active(&mut p, opts, &mut work),
         QpMethod::InteriorPoint => problem.interior(&mut p, opts, &mut work),
@@ -500,7 +552,7 @@ pub fn qp_dual(
             dual[row.index] = z;
         }
     }
-    let value = h
+    let value: f64 = h
         .chunks_exact(n)
         .zip(&p.x)
         .zip(g)
@@ -511,7 +563,11 @@ pub fn qp_dual(
             x: p.x,
             value,
             iterations,
-            status,
+            status: if value.is_finite() {
+                status
+            } else {
+                Status::NumericalFailure
+            },
             optimality: p.optimality,
             violation: p.violation,
         },
@@ -531,7 +587,8 @@ pub fn quadprog(
     qp_dual(h, g, linear, bounds, x0, method, opts).0
 }
 
-/// Minimize half the squared residual via the normal equations.
+/// Least squares with a thin SVD. Keep every coefficient in the constrained
+/// problem: a constraint can identify a direction in the null space of A.
 pub fn lsqlin(
     design: &[f64],
     target: &[f64],
@@ -541,33 +598,143 @@ pub fn lsqlin(
     method: QpMethod,
     opts: Options,
 ) -> Solution {
-    let n = x0.len();
-    if n == 0 || design.len() != n * target.len() {
+    use nalgebra::{linalg::SVD, DMatrix, DVector};
+    let (n, m, rows) = (x0.len(), target.len(), linear.b.len());
+    if n == 0
+        || m == 0
+        || n.checked_mul(m) != Some(design.len())
+        || n.checked_mul(rows) != Some(linear.a.len())
+        || linear.eq > rows
+        || !bounds.valid(n)
+        || !(opts.tol.is_finite() && opts.tol > 0.)
+        || !design
+            .iter()
+            .chain(target)
+            .chain(x0)
+            .chain(linear.a)
+            .chain(linear.b)
+            .all(|v| v.is_finite())
+    {
         return Solution::invalid();
     }
-    let mut h = vec![0.; n * n];
-    let mut g = vec![0.; n];
-    for (a, t) in design.chunks_exact(n).zip(target) {
-        for j in 0..n {
-            g[j] -= a[j] * t;
-            for i in 0..=j {
-                h[j * n + i] += a[j] * a[i];
+    let mut sol = Solution {
+        x: x0.to_vec(),
+        value: f64::INFINITY,
+        iterations: 0,
+        status: Status::NumericalFailure,
+        optimality: f64::INFINITY,
+        violation: f64::INFINITY,
+    };
+    let Some(svd) = SVD::try_new(
+        DMatrix::from_row_slice(m, n, design),
+        true,
+        true,
+        f64::EPSILON,
+        1000,
+    ) else {
+        return sol;
+    };
+    let s = svd.singular_values;
+    let vt = svd.v_t.unwrap();
+    let y = svd.u.unwrap().tr_mul(&DVector::from_column_slice(target));
+    let cutoff = s[0] * (m.max(n) as f64 * f64::EPSILON);
+    let rank = s.iter().take_while(|&&v| v > cutoff).count();
+    if !s.iter().chain(y.iter()).all(|v| v.is_finite()) {
+        return sol;
+    }
+    let mut gradient = vec![0.; n];
+    let unrestricted = rows == 0
+        && bounds
+            .lower
+            .iter()
+            .chain(bounds.upper)
+            .all(|v| v.is_infinite());
+    if unrestricted {
+        sol.x.fill(0.);
+        for k in 0..rank {
+            for j in 0..n {
+                sol.x[j] += vt[(k, j)] * (y[k] / s[k]);
             }
         }
-    }
-    for i in 0..n {
-        for j in 0..i {
-            h[j * n + i] = h[i * n + j];
+        sol.iterations = 1;
+        sol.status = Status::Converged;
+        sol.violation = 0.;
+    } else {
+        // Introduce residual coordinates t = S V' x - U' b and minimize
+        // ||t||²/2. This avoids forming A'A even for constrained problems.
+        let d = n + rank;
+        let mut h = vec![0.; d * d];
+        let mut a = vec![0.; (rank + rows) * d];
+        let mut b = Vec::with_capacity(rank + rows);
+        let mut start = x0.to_vec();
+        for k in 0..rank {
+            h[(n + k) * d + n + k] = 1.;
+            for j in 0..n {
+                a[k * d + j] = s[k] * vt[(k, j)];
+            }
+            a[k * d + n + k] = -1.;
+            b.push(y[k]);
+            start.push(dot(&a[k * d..k * d + n], x0) - y[k]);
+        }
+        for (src, dst) in linear
+            .a
+            .chunks_exact(n)
+            .zip(a[rank * d..].chunks_exact_mut(d))
+        {
+            dst[..n].copy_from_slice(src);
+        }
+        b.extend_from_slice(linear.b);
+        let mut lower = bounds.lower.to_vec();
+        let mut upper = bounds.upper.to_vec();
+        lower.resize(d, f64::NEG_INFINITY);
+        upper.resize(d, f64::INFINITY);
+        let (mut fit, dual) = qp_dual(
+            &h,
+            &vec![0.; d],
+            Linear {
+                a: &a,
+                b: &b,
+                eq: rank + linear.eq,
+            },
+            Bounds {
+                lower: &lower,
+                upper: &upper,
+            },
+            &start,
+            method,
+            opts,
+        );
+        if fit.status == Status::InvalidInput {
+            return sol;
+        }
+        fit.x.truncate(n);
+        sol = fit;
+        for (row, &z) in linear.a.chunks_exact(n).zip(&dual[rank..]) {
+            for (v, c) in gradient.iter_mut().zip(row) {
+                *v += z * c;
+            }
+        }
+        for j in 0..n {
+            gradient[j] += dual[b.len() + d + j] - dual[b.len() + j];
         }
     }
-    let mut sol = quadprog(&h, &g, linear, bounds, x0, method, opts);
-    if sol.status != Status::InvalidInput {
-        sol.value = 0.5
-            * design
-                .chunks_exact(n)
-                .zip(target)
-                .map(|(a, t)| (dot(a, &sol.x) - t).powi(2))
-                .sum::<f64>();
+    sol.value = 0.;
+    for (row, &t) in design.chunks_exact(n).zip(target) {
+        let r = dot(row, &sol.x) - t;
+        sol.value += 0.5 * r * r;
+        for (v, c) in gradient.iter_mut().zip(row) {
+            *v += r * c;
+        }
+    }
+    sol.optimality = if unrestricted {
+        norm_inf(&gradient)
+    } else {
+        sol.optimality.max(norm_inf(&gradient))
+    };
+    if !sol.value.is_finite() || !gradient.iter().all(|v| v.is_finite()) {
+        sol.status = Status::NumericalFailure;
+    } else if sol.status == Status::Converged && sol.optimality > opts.tol {
+        sol.status = Status::Stalled;
     }
     sol
 }

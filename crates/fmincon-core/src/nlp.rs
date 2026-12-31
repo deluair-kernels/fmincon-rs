@@ -188,6 +188,7 @@ fn fraction(x: &[f64], d: &[f64], tau: f64) -> f64 {
 }
 
 struct Newton {
+    factor: linalg::Predictor,
     mat: Vec<f64>,
     rhs: Vec<f64>,
     central: Vec<f64>,
@@ -197,6 +198,7 @@ struct Newton {
 impl Newton {
     fn new(n: usize, e: usize, r: usize) -> Self {
         Self {
+            factor: Default::default(),
             mat: vec![0.; (n + e) * (n + e)],
             rhs: vec![0.; n + e],
             central: vec![0.; r - e],
@@ -212,19 +214,27 @@ impl Newton {
         grad: &[f64],
         s: &[f64],
         lambda: &[f64],
+        reuse: bool,
     ) -> bool {
         let n = pt.x.len();
         let d = self.rhs.len();
         let e = d - n;
         let a = &mut self.mat;
-        a.fill(0.);
+        if !reuse {
+            a.fill(0.);
+        }
         for i in 0..n {
             self.rhs[i] = -grad[i];
-            a[i * d..i * d + n].copy_from_slice(&h[i * n..i * n + n]);
+            if !reuse {
+                a[i * d..i * d + n].copy_from_slice(&h[i * n..i * n + n]);
+            }
         }
         for (k, row) in pt.j.chunks_exact(n).enumerate() {
             if k < e {
                 self.rhs[n + k] = -pt.c[k];
+                if reuse {
+                    continue;
+                }
                 for i in 0..n {
                     a[(n + k) * d + i] = row[i];
                     a[i * d + n + k] = row[i];
@@ -238,13 +248,21 @@ impl Newton {
                         continue;
                     }
                     self.rhs[i] += row[i] * v;
+                    if reuse {
+                        continue;
+                    }
                     for j in 0..n {
                         a[i * d + j] += row[i] * w * row[j];
                     }
                 }
             }
         }
-        if !kkt(a, &mut self.rhs) {
+        let solved = if reuse {
+            self.factor.correct(a, &mut self.rhs)
+        } else {
+            self.factor.factor_solve(a, &mut self.rhs)
+        };
+        if !solved {
             return false;
         }
         self.dl[..e].copy_from_slice(&self.rhs[n..]);
@@ -273,7 +291,7 @@ impl Newton {
         for i in 0..s.len() {
             self.central[i] = s[i] * z[i];
         }
-        if !self.direction(pt, h, grad, s, lambda) {
+        if !self.direction(pt, h, grad, s, lambda, false) {
             return None;
         }
         if s.is_empty() {
@@ -291,7 +309,8 @@ impl Newton {
         for i in 0..s.len() {
             self.central[i] += self.ds[i] * self.dl[e + i] - target;
         }
-        self.direction(pt, h, grad, s, lambda).then_some(target)
+        self.direction(pt, h, grad, s, lambda, true)
+            .then_some(target)
     }
 }
 
@@ -446,7 +465,51 @@ pub fn fmincon(
                 .unwrap()
                 .solve(&model, &pt.g, linear, qp_opts)
             else {
-                break Status::Stalled;
+                // A nonlinear feasible set may have an inconsistent tangent
+                // model here. Restore feasibility within the original box.
+                if violation <= opts.tol || m == 0 {
+                    break Status::Stalled;
+                }
+                let restored = lsqnonlin(
+                    |x, c, j| {
+                        if !p.evaluate(x, &mut y, c, j).is_finite() {
+                            c.fill(f64::NAN);
+                            return;
+                        }
+                        for (v, row) in c.iter_mut().zip(j.chunks_exact_mut(n)).skip(eq) {
+                            if *v <= 0. {
+                                *v = 0.;
+                                row.fill(0.);
+                            }
+                        }
+                    },
+                    &pt.x,
+                    m,
+                    bounds,
+                    LeastMethod::Reflective,
+                    Options {
+                        tol: qp_opts.tol,
+                        max_iter: opts.max_iter - iter,
+                    },
+                );
+                trial.x.copy_from_slice(&restored.x);
+                if !trial.eval(p, bounds, fixed, m)
+                    || trial.c[e..]
+                        .iter()
+                        .copied()
+                        .fold(norm_inf(&trial.c[..e]), f64::max)
+                        >= violation
+                {
+                    break Status::Stalled;
+                }
+                iter += restored.iterations.max(1);
+                lambda.fill(0.);
+                h.fill(0.);
+                for i in 0..n {
+                    h[i * n + i] = 1.;
+                }
+                std::mem::swap(&mut trial, &mut pt);
+                continue;
             };
             newton.rhs[..n].copy_from_slice(dx);
             for i in 0..r {

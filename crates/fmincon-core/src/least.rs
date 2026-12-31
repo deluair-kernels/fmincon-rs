@@ -80,9 +80,14 @@ impl Model<'_> {
                 rotate(qr, row);
             }
         }
+        let cutoff = if lambda == 0. {
+            (0..n).map(|i| qr[i * w + i].abs()).fold(0., f64::max) * (n as f64 * f64::EPSILON)
+        } else {
+            0.
+        };
         for i in (0..n).rev() {
             let ri = &qr[i * w..(i + 1) * w];
-            if ri[i] == 0. {
+            if ri[i].abs() <= cutoff {
                 return false;
             }
             q[i] = (ri[n] - dot(&ri[i + 1..n], &q[i + 1..])) / ri[i];
@@ -201,8 +206,8 @@ fn run(
     for (i, xi) in x.iter_mut().enumerate() {
         *xi = xi.clamp(bounds.lower[i], bounds.upper[i]);
     }
-    let mut r = vec![0.; m];
-    let mut jac = vec![0.; m * n];
+    let mut r = vec![f64::NAN; m];
+    let mut jac = vec![f64::NAN; m * n];
     let mut tr = r.clone();
     let mut tj = jac.clone();
     let mut trial = vec![0.; n];
@@ -228,44 +233,49 @@ fn run(
         if !dot(&r, &r).is_finite() || !jac.iter().all(|v| v.is_finite()) {
             break Status::NumericalFailure;
         }
-        optimality = 0.;
-        for i in 0..n {
-            let mut grad = 0.;
-            let mut sq = 0.;
+        if refresh {
+            optimality = 0.;
+            g.fill(0.);
+            d.fill(0.);
             for (a, &v) in jac.chunks_exact(n).zip(&r) {
-                grad += a[i] * v;
-                sq += a[i] * a[i];
+                for i in 0..n {
+                    g[i] += a[i] * v;
+                    d[i] += a[i] * a[i];
+                }
             }
-            if !grad.is_finite() || !sq.is_finite() {
-                optimality = f64::INFINITY;
-                break;
+            for i in 0..n {
+                let (grad, sq) = (g[i], d[i]);
+                if !grad.is_finite() || !sq.is_finite() {
+                    optimality = f64::INFINITY;
+                    break;
+                }
+                let dist = if grad > 0. {
+                    x[i] - bounds.lower[i]
+                } else if grad < 0. {
+                    bounds.upper[i] - x[i]
+                } else {
+                    f64::INFINITY
+                };
+                optimality = optimality.max(grad.abs().min(dist));
+                let fixed = bounds.lower[i] == bounds.upper[i] || dist == 0.;
+                d[i] = if fixed {
+                    0.
+                } else if !reflective {
+                    1. / sq.sqrt().max(1e-12)
+                } else if dist.is_finite() {
+                    dist.sqrt()
+                } else {
+                    1.
+                };
+                c[i] = if fixed {
+                    1.
+                } else if reflective && dist.is_finite() {
+                    grad.abs()
+                } else {
+                    0.
+                };
+                g[i] = grad * d[i];
             }
-            let dist = if grad > 0. {
-                x[i] - bounds.lower[i]
-            } else if grad < 0. {
-                bounds.upper[i] - x[i]
-            } else {
-                f64::INFINITY
-            };
-            optimality = optimality.max(grad.abs().min(dist));
-            let fixed = bounds.lower[i] == bounds.upper[i] || dist == 0.;
-            d[i] = if fixed {
-                0.
-            } else if !reflective {
-                1. / sq.sqrt().max(1e-12)
-            } else if dist.is_finite() {
-                dist.sqrt()
-            } else {
-                1.
-            };
-            c[i] = if fixed {
-                1.
-            } else if reflective && dist.is_finite() {
-                grad.abs()
-            } else {
-                0.
-            };
-            g[i] = grad * d[i];
         }
         if !optimality.is_finite() || !norm(&g).is_finite() {
             break Status::NumericalFailure;
@@ -367,6 +377,8 @@ fn run(
         if trial == x || pred <= 0. {
             break Status::Stalled;
         }
+        tr.fill(f64::NAN);
+        tj.fill(f64::NAN);
         f(&trial, &mut tr, &mut tj);
         let actual = 0.5
             * r.iter()

@@ -5,17 +5,20 @@ if [[ -d .github/workflows ]] && find .github/workflows \( -name '*.yml' -o -nam
     echo "Hosted workflow found" >&2
     exit 1
 fi
-if git ls-files | grep -E '(^|/)(\.prompt\.txt|\.events\.jsonl|\.last\.md|\.status|\.runner\.sh|\.run\.log|.*\.DONE|target/|__pycache__/|\.github/workflows/.*\.ya?ml$)'; then
+if git ls-files | grep -E '(^|/)(\.prompt\.txt|\.events\.jsonl|\.last\.md|\.status|\.runner\.sh|\.run\.log|.*\.DONE|.*\.log$|.*\.dta$|target/|__pycache__/|\.github/workflows/.*\.ya?ml$)'; then
     echo "Forbidden tracked file" >&2
     exit 1
 fi
+export RUSTFLAGS="-C target-cpu=native"
+export C_BENCH_FLAGS="-O3 -mcpu=native"
+if [[ "$(uname -m)" == x86_64 ]]; then
+    export C_BENCH_FLAGS="-O3 -march=native"
+fi
 cargo fmt --all --check
-cargo clippy --all-targets -- -D warnings
-cargo test --release
-cargo build --release
-for size in 16 64; do
-    clang -O3 -ffp-contract=off -Wall -Wextra -Werror -DN="$((size+1))" benchmarks/reference.c -o "target/reference$size"
-done
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --release
+cargo build --locked --release
+clang $C_BENCH_FLAGS -Wall -Wextra -Werror benchmarks/reference.c -o target/reference
 clang -Wall -Wextra -Werror -Ibindings -x c - -Ltarget/release -lfmincon_core -Wl,-rpath,"$PWD/target/release" -o target/c-api <<'C'
 #include "fmincon.h"
 #include <math.h>
@@ -30,5 +33,7 @@ int main(void) {
 C
 target/c-api
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 MKL_NUM_THREADS=1
-export UV_CACHE_DIR="${UV_CACHE_DIR:-$PWD/target/uv-cache}"
-uv run --no-project --python 3.14 --with scipy --with numpy python benchmarks/check.py
+python="${PYTHON:-/tmp/sota-venv/bin/python}"
+if [[ ! -x "$python" ]]; then python=python3; fi
+unset PYTHONOPTIMIZE FMINCON_LIB
+"$python" benchmarks/check.py "$@"

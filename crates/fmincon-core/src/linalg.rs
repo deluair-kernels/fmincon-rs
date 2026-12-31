@@ -3,6 +3,11 @@ use std::collections::BTreeMap;
 /// In-place row-pivoted elimination. The right-hand side receives the solution.
 #[inline(always)]
 pub fn solve(a: &mut [f64], b: &mut [f64]) -> bool {
+    eliminate(a, b, &mut [])
+}
+
+#[inline(always)]
+fn eliminate(a: &mut [f64], b: &mut [f64], swaps: &mut [usize]) -> bool {
     let n = b.len();
     if n.checked_mul(n) != Some(a.len()) {
         return false;
@@ -18,8 +23,12 @@ pub fn solve(a: &mut [f64], b: &mut [f64]) -> bool {
                     p = i
                 }
             }
+            if !swaps.is_empty() {
+                swaps[k] = p;
+            }
             if p != k {
-                for j in start..n {
+                let first = if swaps.is_empty() { start } else { 0 };
+                for j in first..n {
                     a.swap(k * n + j, p * n + j)
                 }
                 b.swap(k, p)
@@ -56,6 +65,12 @@ pub fn solve(a: &mut [f64], b: &mut [f64]) -> bool {
             }
         }
     }
+    backsolve(a, b)
+}
+
+#[inline(always)]
+fn backsolve(a: &[f64], b: &mut [f64]) -> bool {
+    let n = b.len();
     for i in (0..n).rev() {
         b[i] = (b[i] - crate::dot(&a[i * n + i + 1..(i + 1) * n], &b[i + 1..])) / a[i * n + i];
     }
@@ -79,7 +94,11 @@ impl SparseLu {
             if i >= n || j >= n || !v.is_finite() {
                 return None;
             }
-            *rows[i].entry(j).or_insert(0.) += v;
+            let entry = rows[i].entry(j).or_insert(0.);
+            *entry += v;
+            if !entry.is_finite() {
+                return None;
+            }
         }
         // Column lists hold original row identifiers, so pivoting only
         // changes the permutation. New fill is registered once per entry.
@@ -188,9 +207,18 @@ pub fn kkt(a: &mut [f64], b: &mut [f64]) -> bool {
     if n.checked_mul(n) != Some(a.len()) {
         return false;
     }
-    if n < 64 || a.iter().filter(|&&v| v != 0.).take(a.len() / 8).count() >= a.len() / 8 {
-        return solve(a, b);
+    if dense(a, n) {
+        solve(a, b)
+    } else {
+        sparse_factor(a, n).is_some_and(|lu| lu.solve(b))
     }
+}
+
+fn dense(a: &[f64], n: usize) -> bool {
+    n < 64 || a.iter().filter(|&&v| v != 0.).take(a.len() / 8).count() >= a.len() / 8
+}
+
+fn sparse_factor(a: &[f64], n: usize) -> Option<SparseLu> {
     SparseLu::factor(
         n,
         a.iter()
@@ -198,7 +226,179 @@ pub fn kkt(a: &mut [f64], b: &mut [f64]) -> bool {
             .filter(|(_, v)| **v != 0.)
             .map(|(i, &v)| (i / n, i % n, v)),
     )
-    .is_some_and(|lu| lu.solve(b))
+}
+
+// The predictor and corrector share a matrix. Dense L and U live in the
+// caller's matrix, including the multipliers from earlier pivot panels.
+#[derive(Default)]
+pub(super) struct Predictor {
+    swaps: Vec<usize>,
+    sparse: Option<SparseLu>,
+}
+impl Predictor {
+    pub(super) fn factor_solve(&mut self, a: &mut [f64], b: &mut [f64]) -> bool {
+        let n = b.len();
+        if dense(a, n) {
+            self.sparse = None;
+            self.swaps.resize(n, 0);
+            eliminate(a, b, &mut self.swaps)
+        } else {
+            self.sparse = sparse_factor(a, n);
+            self.sparse.as_ref().is_some_and(|lu| lu.solve(b))
+        }
+    }
+    pub(super) fn correct(&self, a: &[f64], b: &mut [f64]) -> bool {
+        if let Some(lu) = &self.sparse {
+            return lu.solve(b);
+        }
+        let n = b.len();
+        for (i, &p) in self.swaps.iter().enumerate() {
+            b.swap(i, p);
+        }
+        for i in 0..n {
+            for j in 0..i {
+                b[i] -= a[i * n + j] * b[j];
+            }
+        }
+        backsolve(a, b)
+    }
+}
+
+/// Solve symmetric [H a; a' 0] systems with right-hand side [0; 1].
+/// Supply row-major matrices of order 2..=32, H positive definite and
+/// a nonzero. Only the lower triangle is read. Reject failed LDL' pivots.
+pub fn budget_kkt<const N: usize>(matrices: &[f64], out: &mut [f64]) -> bool {
+    if !(2..=32).contains(&N)
+        || !out.len().is_multiple_of(N)
+        || out.len().checked_mul(N) != Some(matrices.len())
+    {
+        return false;
+    }
+    let systems = matrices.as_chunks::<N>().0.as_chunks::<N>().0;
+    let results = out.as_chunks_mut::<N>().0;
+    let (blocks, tail) = systems.as_chunks::<4>();
+    let (full, rest) = results.as_chunks_mut::<4>();
+    if !solve_blocks(blocks, full) {
+        return false;
+    }
+    if !tail.is_empty() {
+        let mut batch = [tail[0]; 4];
+        batch[..tail.len()].copy_from_slice(tail);
+        let mut x = [[0.; N]; 4];
+        if !budget_block(&batch, &mut x) {
+            return false;
+        }
+        rest.copy_from_slice(&x[..tail.len()]);
+    }
+    true
+}
+
+#[inline(never)]
+fn solve_blocks<const N: usize>(blocks: &[[[[f64; N]; N]; 4]], full: &mut [[[f64; N]; 4]]) -> bool {
+    for (batch, x) in blocks.iter().zip(full.iter_mut()) {
+        if !budget_block(batch, x) {
+            return false;
+        }
+    }
+    true
+}
+type Block<const N: usize> = [[[f64; 4]; N]; N];
+
+#[inline(always)]
+fn pivot<const N: usize>(a: &mut Block<N>, j: usize) -> bool {
+    if j >= N {
+        return true;
+    }
+    let mut good = true;
+    let mut inverse = [0.; 4];
+    for (v, d) in inverse.iter_mut().zip(a[j][j]) {
+        let positive = j + 1 < N;
+        good &= (if positive { d > 0. } else { d < 0. }) & d.is_finite();
+        *v = 1. / d;
+    }
+    if j + 1 == N {
+        a[j][j] = inverse;
+        return good;
+    }
+    // Descend so the entries below this pivot are still unscaled
+    // when computing the rank-one update to row i.
+    for i in (j + 1..N).rev() {
+        let mut l = a[i][j];
+        for lane in 0..4 {
+            l[lane] *= inverse[lane];
+        }
+        let mut k = j + 1;
+        while k <= i {
+            for (lane, &v) in l.iter().enumerate() {
+                a[i][k][lane] = (-v).mul_add(a[k][j][lane], a[i][k][lane]);
+            }
+            k += 1;
+        }
+        a[i][j] = l;
+    }
+    good
+}
+
+#[inline(always)]
+fn substitute<const N: usize>(a: &mut Block<N>, j: usize) {
+    if j + 1 >= N {
+        return;
+    }
+    let mut x = [0.; 4];
+    for (i, row) in a.iter().enumerate().skip(j + 1) {
+        for (lane, v) in x.iter_mut().enumerate() {
+            *v = (-row[j][lane]).mul_add(row[i][lane], *v);
+        }
+    }
+    a[j][j] = x;
+}
+
+#[inline(always)]
+fn budget_block<const N: usize>(batch: &[[[f64; N]; N]; 4], results: &mut [[f64; N]; 4]) -> bool {
+    let mut a = [[[0.; 4]; N]; N];
+    for (k, m) in batch.iter().enumerate() {
+        for i in 0..N {
+            for j in 0..=i {
+                a[i][j][k] = m[i][j];
+            }
+        }
+    }
+    // Unroll the leading panel so small systems stay in registers.
+    if !(pivot(&mut a, 0)
+        && pivot(&mut a, 1)
+        && pivot(&mut a, 2)
+        && pivot(&mut a, 3)
+        && pivot(&mut a, 4)
+        && pivot(&mut a, 5)
+        && pivot(&mut a, 6)
+        && pivot(&mut a, 7))
+    {
+        return false;
+    }
+    for j in 8..N {
+        if !pivot(&mut a, j) {
+            return false;
+        }
+    }
+    // L^-1 e_last = e_last. Reuse diagonal slots for the solution.
+    for j in (7..N - 1).rev() {
+        substitute(&mut a, j);
+    }
+    substitute(&mut a, 6);
+    substitute(&mut a, 5);
+    substitute(&mut a, 4);
+    substitute(&mut a, 3);
+    substitute(&mut a, 2);
+    substitute(&mut a, 1);
+    substitute(&mut a, 0);
+    let mut valid = true;
+    for (k, x) in results.iter_mut().enumerate() {
+        for i in 0..N {
+            x[i] = a[i][i][k];
+            valid &= x[i].is_finite();
+        }
+    }
+    valid
 }
 
 #[cfg(test)]
