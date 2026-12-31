@@ -7,6 +7,7 @@ pub enum QpMethod {
 }
 
 // A bound contributes just one nonzero to the Schur complement.
+#[derive(Clone, Copy)]
 struct Row<'a> {
     offset: usize,
     coeff: &'a [f64],
@@ -25,10 +26,36 @@ impl Row<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Rows<'a> {
+    Mixed(&'a [Row<'a>]),
+    Dense(Linear<'a>),
+}
+impl Rows<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Mixed(rows) => rows.len(),
+            Self::Dense(l) => l.b.len(),
+        }
+    }
+    fn get(&self, i: usize, n: usize) -> Row<'_> {
+        match self {
+            Self::Mixed(rows) => rows[i],
+            Self::Dense(l) => Row {
+                offset: 0,
+                coeff: &l.a[i * n..(i + 1) * n],
+                rhs: l.b[i],
+                index: i,
+                fixed: false,
+            },
+        }
+    }
+}
+
 struct Qp<'a> {
     h: &'a [f64],
     g: &'a [f64],
-    rows: &'a [Row<'a>],
+    rows: Rows<'a>,
     eq: usize,
 }
 
@@ -49,7 +76,8 @@ impl Qp<'_> {
         }
         p.violation = 0.;
         p.optimality = 0.;
-        for (i, row) in self.rows.iter().enumerate() {
+        for i in 0..self.rows.len() {
+            let row = self.rows.get(i, n);
             let r = row.eval(&p.x) - row.rhs;
             p.residual[i] = r;
             row.add(&mut p.grad, p.z[i]);
@@ -93,7 +121,7 @@ impl Qp<'_> {
                 b[i] = -p.grad[i];
             }
             for (j, &k) in set.iter().enumerate() {
-                let row = &self.rows[k];
+                let row = self.rows.get(k, n);
                 let i = n + j;
                 row.add(&mut a[i * d..i * d + n], 1.);
                 for (c, &v) in row.coeff.iter().enumerate() {
@@ -103,7 +131,8 @@ impl Qp<'_> {
                 b[i] = -p.residual[k];
             }
             if let Some((s, q)) = barrier {
-                for (j, row) in self.rows[self.eq..].iter().enumerate() {
+                for j in 0..self.rows.len() - self.eq {
+                    let row = self.rows.get(self.eq + j, n);
                     let ratio = p.z[self.eq + j] / s[j];
                     row.add(b, -q[j]);
                     for (c, &v) in row.coeff.iter().enumerate() {
@@ -120,26 +149,27 @@ impl Qp<'_> {
         false
     }
 
-    fn interior(&self, p: &mut Point, opts: Options) -> (Status, usize) {
+    fn interior(&self, p: &mut Point, opts: Options, work: &mut Workspace) -> (Status, usize) {
+        let Workspace {
+            set, w, s, ds, dz, ..
+        } = work;
         let n = self.g.len();
         let m = self.rows.len() - self.eq;
-        let set: Vec<_> = (0..self.eq).collect();
-        let mut w = System::new(n + self.eq);
-        let mut s: Vec<_> = self.rows[self.eq..]
-            .iter()
-            .map(|r| (r.rhs - r.eval(&p.x)).max(1.))
-            .collect();
+        set.clear();
+        set.extend(0..self.eq);
+        for (j, v) in s.iter_mut().enumerate() {
+            let row = self.rows.get(self.eq + j, n);
+            *v = (row.rhs - row.eval(&p.x)).max(1.);
+        }
         p.z.fill(0.);
         p.z[self.eq..].fill(1.);
-        let mut ds = vec![0.; m];
-        let mut dz = vec![0.; m];
         for iter in 0..=opts.max_iter {
             self.measure(p);
             if !p.optimality.is_finite() {
                 return (Status::NumericalFailure, iter);
             }
             let z = &p.z[self.eq..];
-            let mu = dot(&s, z) / m.max(1) as f64;
+            let mu = dot(s, z) / m.max(1) as f64;
             if p.optimality.max(p.violation) <= opts.tol && mu <= opts.tol {
                 return (Status::Converged, iter);
             }
@@ -154,17 +184,18 @@ impl Qp<'_> {
                     let product = if pass == 0 { 0. } else { ds[j] * dz[j] };
                     dz[j] = (z[j] * p.residual[self.eq + j] + target - product) / s[j];
                 }
-                if !self.step(p, &mut w, &set, Some((&s, &dz))) {
+                if !self.step(p, w, set, Some((s, dz))) {
                     return (Status::NumericalFailure, iter);
                 }
-                for (j, row) in self.rows[self.eq..].iter().enumerate() {
+                for j in 0..self.rows.len() - self.eq {
+                    let row = self.rows.get(self.eq + j, n);
                     let dx = row.eval(&w.rhs);
                     ds[j] = -s[j] - p.residual[self.eq + j] - dx;
                     dz[j] += z[j] * dx / s[j];
                 }
                 let fraction = if pass == 0 { 1. } else { 0.995 };
-                ap = limit(&s, &ds, fraction);
-                ad = limit(z, &dz, fraction);
+                ap = limit(s, ds, fraction);
+                ad = limit(z, dz, fraction);
                 if pass == 0 && m > 0 {
                     let aff = (0..m)
                         .map(|j| (s[j] + ap * ds[j]) * (z[j] + ad * dz[j]))
@@ -208,24 +239,96 @@ impl System {
     }
 }
 
+struct Workspace {
+    w: System,
+    set: Vec<usize>,
+    active: Vec<bool>,
+    s: Vec<f64>,
+    ds: Vec<f64>,
+    dz: Vec<f64>,
+    eye: Vec<f64>,
+    projection_g: Vec<f64>,
+}
+impl Workspace {
+    fn new(n: usize, eq: usize, m: usize, active: bool) -> Self {
+        let extra = if active { n.min(m - eq) } else { 0 };
+        Self {
+            w: System::new(n + eq + extra),
+            set: Vec::with_capacity(eq + extra),
+            active: vec![false; m],
+            s: vec![0.; m - eq],
+            ds: vec![0.; m - eq],
+            dz: vec![0.; m - eq],
+            eye: Vec::new(),
+            projection_g: vec![0.; n],
+        }
+    }
+}
+
+// SQP already represents all bounds as rows. Borrow its current linearization
+// and keep the working set, projection and KKT buffers across subproblems.
+pub(super) struct Subproblem {
+    work: Workspace,
+    point: Point,
+}
+impl Subproblem {
+    pub(super) fn new(n: usize, eq: usize, m: usize) -> Self {
+        Self {
+            work: Workspace::new(n, eq, m, true),
+            point: Point {
+                x: vec![0.; n],
+                z: vec![0.; m],
+                grad: vec![0.; n],
+                residual: vec![0.; m],
+                violation: 0.,
+                optimality: 0.,
+            },
+        }
+    }
+    pub(super) fn solve(
+        &mut self,
+        h: &[f64],
+        g: &[f64],
+        linear: Linear,
+        opts: Options,
+    ) -> Option<(&[f64], &[f64])> {
+        let qp = Qp {
+            h,
+            g,
+            rows: Rows::Dense(linear),
+            eq: linear.eq,
+        };
+        self.point.x.fill(0.);
+        self.point.z.fill(0.);
+        let (status, _) = qp.active(&mut self.point, opts, &mut self.work);
+        (status == Status::Converged).then_some((&self.point.x, &self.point.z))
+    }
+}
+
 impl Qp<'_> {
-    fn active(&self, p: &mut Point, opts: Options) -> (Status, usize) {
+    fn active(&self, p: &mut Point, opts: Options, work: &mut Workspace) -> (Status, usize) {
         let n = self.g.len();
         let mut used = 0;
         self.measure(p);
         if p.violation > opts.tol && self.eq < self.rows.len() {
             // Project the infeasible initial point onto the feasible polyhedron.
-            let mut eye = vec![0.; n * n];
+            let mut eye = std::mem::take(&mut work.eye);
+            eye.resize(n * n, 0.);
             for j in 0..n {
                 eye[j * n + j] = 1.;
             }
-            let g: Vec<_> = p.x.iter().map(|v| -v).collect();
+            let mut g = std::mem::take(&mut work.projection_g);
+            for (v, x) in g.iter_mut().zip(&p.x) {
+                *v = -x;
+            }
             let projection = Qp {
                 g: &g,
                 h: &eye,
                 ..*self
             };
-            let (status, it) = projection.interior(p, opts);
+            let (status, it) = projection.interior(p, opts, work);
+            work.eye = eye;
+            work.projection_g = g;
             used = it;
             p.z.fill(0.);
             self.measure(p);
@@ -233,10 +336,10 @@ impl Qp<'_> {
                 return (status, used);
             }
         }
-        let mut set = Vec::with_capacity(self.rows.len());
+        let Workspace { set, active, w, .. } = work;
+        set.clear();
         set.extend(0..self.eq);
-        let mut active = vec![false; self.rows.len()];
-        let mut w = System::new(n + self.eq + n.min(self.rows.len() - self.eq));
+        active.fill(false);
         for iter in used..=opts.max_iter {
             self.measure(p);
             if !p.optimality.is_finite() {
@@ -251,13 +354,14 @@ impl Qp<'_> {
             if n + set.len() > w.rhs.len() {
                 return (Status::Stalled, iter);
             }
-            if !self.step(p, &mut w, &set, None) {
+            if !self.step(p, w, set, None) {
                 return (Status::NumericalFailure, iter);
             }
             let mut blocker = None;
             let mut alpha = 1.;
-            for (i, row) in self.rows.iter().enumerate().skip(self.eq) {
-                if active[i] {
+            for (i, &used) in active.iter().enumerate().skip(self.eq) {
+                let row = self.rows.get(i, n);
+                if used {
                     continue;
                 }
                 let den = row.eval(&w.rhs);
@@ -372,7 +476,7 @@ pub fn qp_dual(
     let problem = Qp {
         h,
         g,
-        rows: &rows,
+        rows: Rows::Mixed(&rows),
         eq,
     };
     let mut p = Point {
@@ -383,9 +487,10 @@ pub fn qp_dual(
         violation: 0.,
         optimality: 0.,
     };
+    let mut work = Workspace::new(n, eq, rows.len(), method == QpMethod::ActiveSet);
     let (status, iterations) = match method {
-        QpMethod::ActiveSet => problem.active(&mut p, opts),
-        QpMethod::InteriorPoint => problem.interior(&mut p, opts),
+        QpMethod::ActiveSet => problem.active(&mut p, opts, &mut work),
+        QpMethod::InteriorPoint => problem.interior(&mut p, opts, &mut work),
     };
     let mut dual = vec![0.; m + 2 * n];
     for (row, z) in rows.iter().zip(p.z) {

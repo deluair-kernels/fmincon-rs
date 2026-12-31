@@ -369,9 +369,7 @@ pub fn fmincon(
     let mut hs = vec![0.; n];
     let mut step = vec![0.; n];
     let mut newton = Newton::new(n, e, r);
-    let zero = vec![0.; n];
-    let lower = vec![f64::NEG_INFINITY; n];
-    let upper = vec![f64::INFINITY; n];
+    let mut subproblem = (!ip).then(|| qp::Subproblem::new(n, e, r));
     let mut b = vec![0.; r];
     let mut penalty = 1f64;
     let mut iter = 0;
@@ -431,35 +429,26 @@ pub fn fmincon(
                 fraction(&lambda[e..], &newton.dl[e..], 0.995),
             )
         } else {
-            for i in 0..r {
-                b[i] = -pt.c[i];
+            for (v, &c) in b.iter_mut().zip(&pt.c) {
+                *v = -c;
             }
             let linear = Linear {
                 a: &pt.j,
                 b: &b,
                 eq: e,
             };
-            let unbounded = Bounds {
-                lower: &lower,
-                upper: &upper,
-            };
             let qp_opts = Options {
                 tol: (opts.tol * 0.1).clamp(1e-13, 1e-8),
                 max_iter: 200.max(2 * r),
             };
-            let (sub, multipliers) = qp_dual(
-                &model,
-                &pt.g,
-                linear,
-                unbounded,
-                &zero,
-                QpMethod::ActiveSet,
-                qp_opts,
-            );
-            if sub.status != Status::Converged {
+            let Some((dx, multipliers)) = subproblem
+                .as_mut()
+                .unwrap()
+                .solve(&model, &pt.g, linear, qp_opts)
+            else {
                 break Status::Stalled;
-            }
-            newton.rhs[..n].copy_from_slice(&sub.x);
+            };
+            newton.rhs[..n].copy_from_slice(dx);
             for i in 0..r {
                 newton.dl[i] = multipliers[i] - lambda[i];
             }
@@ -468,11 +457,11 @@ pub fn fmincon(
         let dx = &newton.rhs[..n];
         let residual = pt.residual(e, &s, 0., &newton.ds);
         let mut slope = dot(&pt.g, dx);
-        for i in 0..s.len() {
-            slope -= target * newton.ds[i] / s[i];
+        for (&ds, &v) in newton.ds.iter().zip(&s) {
+            slope -= target * ds / v;
         }
-        for i in 0..r {
-            penalty = penalty.max(1.1 * (lambda[i] + newton.dl[i]).abs());
+        for (&l, &dl) in lambda.iter().zip(&newton.dl) {
+            penalty = penalty.max(1.1 * (l + dl).abs());
         }
         if residual > opts.tol {
             penalty = penalty.max(1.1 * slope / residual);
@@ -482,14 +471,14 @@ pub fn fmincon(
         // changes directly to avoid cancellation in the barrier sum.
         let mut accepted = false;
         for _ in 0..45 {
-            for i in 0..n {
-                trial.x[i] = (pt.x[i] + ap * dx[i]).clamp(bounds.lower[i], bounds.upper[i]);
+            for (i, &d) in dx.iter().enumerate() {
+                trial.x[i] = (pt.x[i] + ap * d).clamp(bounds.lower[i], bounds.upper[i]);
             }
             if trial.eval(p, bounds, fixed, m) {
                 let mut diff =
                     trial.f - pt.f + penalty * (trial.residual(e, &s, ap, &newton.ds) - residual);
-                for i in 0..s.len() {
-                    diff -= target * (ap * newton.ds[i] / s[i]).ln_1p();
+                for (&ds, &v) in newton.ds.iter().zip(&s) {
+                    diff -= target * (ap * ds / v).ln_1p();
                 }
                 let roundoff = 32.
                     * f64::EPSILON
@@ -508,11 +497,11 @@ pub fn fmincon(
         if !accepted {
             break Status::Stalled;
         }
-        for i in 0..r {
-            lambda[i] += ad * newton.dl[i];
+        for (v, &dl) in lambda.iter_mut().zip(&newton.dl) {
+            *v += ad * dl;
         }
-        for i in 0..s.len() {
-            s[i] += ap * newton.ds[i];
+        for (v, &ds) in s.iter_mut().zip(&newton.ds) {
+            *v += ap * ds;
         }
         if hessian != Hessian::Exact {
             pt.lagrangian(&lambda, &mut grad);
